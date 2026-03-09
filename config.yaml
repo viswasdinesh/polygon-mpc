@@ -1,0 +1,32 @@
+vehicle:
+  wheelbase: 2.5          # m
+  length: 4.0             # m
+  width:  1.7             # m
+  vel_limit: 2.0          # m/s
+  steer_ang_limit: 0.70   # rad
+  
+control:
+  acc_limit: 1.0          # m/s^2
+  steer_rate_lim: 6.28    # rad/s
+
+mpc:
+  dt: 0.05
+  horizon: 50
+  max_steps: 200
+
+cost:
+  Q:
+    x: 10.0
+    y: 10.0
+    v: 1.0
+    theta: 1.0
+    delta: 0.1
+  R:
+    a: 0.1
+    delta_dot: 0.1
+  Q_terminal:
+    x: 20.0
+    y: 20.0
+    v: 1.0
+    theta: 5.0
+    delta: 1.0
