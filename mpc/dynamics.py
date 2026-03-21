@@ -17,8 +17,13 @@ class BicycleKinematics:
         x = ca.SX.sym("x", 5)
         u = ca.SX.sym("u", 2)
 
-        px, py, v, theta, delta = x
-        v_dot, delta_dot = u
+        px    = x[0]
+        py    = x[1]
+        v     = x[2]
+        theta = x[3]
+        delta = x[4]
+        v_dot     = u[0]
+        delta_dot = u[1]
 
         x_next = ca.vertcat(
             px + v * ca.cos(theta) * self.dt,

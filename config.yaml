@@ -11,8 +11,11 @@ control:
 
 mpc:
   dt: 0.05
-  horizon: 50
-  max_steps: 200
+  horizon: 20
+  max_steps: 500
+  safety_margin: 0.05      # m  (d_margin from paper)
+  acc_limit: 1.0            # m/s^2
+  steer_rate_lim: 6.28      # rad/s
 
 cost:
   Q:

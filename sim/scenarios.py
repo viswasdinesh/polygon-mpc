@@ -1,0 +1,258 @@
+"""
+Paper-faithful simulation scenarios (arXiv 2505.04935).
+
+Scenarios
+---------
+1. reverse_parking   — back into a spot between parked cars
+2. parallel_parking  — squeeze into a parallel slot
+3. polygon_obstacle  — navigate through polygon obstacles in tight space
+4. circle_obstacle   — same layout but with circular (16-gon) obstacles
+
+Also retains the three legacy "circle-approximation-failure" scenarios for
+backward compatibility (narrow_corridor, tight_gap, parallel_parking_demo).
+"""
+
+import numpy as np
+
+
+# ======================================================================
+# Helpers
+# ======================================================================
+
+def _box(cx, cy, hw, hh, theta=0.0):
+    """Axis-aligned (or rotated) rectangle as (4,2) open polygon."""
+    c, s = np.cos(theta), np.sin(theta)
+    R = np.array([[c, -s], [s, c]])
+    body = np.array([[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]])
+    return (R @ body.T).T + np.array([cx, cy])
+
+
+def _regular_polygon(cx, cy, r, n=16):
+    """Regular n-gon centred at (cx, cy) with circumradius r."""
+    angles = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    return np.column_stack([cx + r * np.cos(angles),
+                            cy + r * np.sin(angles)])
+
+
+# ======================================================================
+# 1.  Reverse Parking
+# ======================================================================
+
+def reverse_parking(n_starts: int | None = None):
+    """Ego vehicle reverses into a parking spot among stationary vehicles.
+
+    Paper: 105 start positions at 0.5 m spacing; goal is the red spot.
+    Layout (top-down):
+        Parked cars on both sides of the target slot.
+
+    Parameters
+    ----------
+    n_starts : int or None
+        Number of uniformly-spaced start positions.
+        None → single representative start.
+    """
+    # Parked-car dimensions (same as ego)
+    car_l, car_w = 4.0, 1.7
+
+    # Parking slot width just fits one car + margin
+    slot_w = car_w + 0.6       # 2.3 m total slot width
+    slot_depth = car_l + 0.5   # 4.5 m
+
+    # Target slot centre  (vehicle backs in along -Y)
+    slot_cx, slot_cy = 0.0, -slot_depth / 2.0
+
+    # Parked cars flanking the slot
+    parked_left  = _box(-(slot_w / 2 + car_w / 2 + 0.15), -car_l / 2,
+                        car_w / 2, car_l / 2)
+    parked_right = _box( (slot_w / 2 + car_w / 2 + 0.15), -car_l / 2,
+                         car_w / 2, car_l / 2)
+
+    # Wall behind the slot
+    back_wall = _box(0.0, -slot_depth - 0.25, slot_w + car_w + 1.0, 0.25)
+
+    obstacles = [parked_left, parked_right, back_wall]
+
+    # Goal: centred in slot, heading = -π/2 (nose up in paper convention)
+    goal = np.array([0.0, -car_l / 2, 0.0, -np.pi / 2, 0.0])
+
+    # Start positions (on the road above the slot)
+    if n_starts is None or n_starts <= 1:
+        starts = [np.array([3.0, 3.0, 0.0, np.pi, 0.0])]
+    else:
+        xs = np.linspace(-3.0, 7.0, n_starts)
+        starts = [np.array([x, 3.0, 0.0, np.pi, 0.0]) for x in xs]
+
+    return dict(
+        name="Reverse Parking",
+        obstacles=obstacles,
+        start=starts[0],
+        goal=goal,
+        starts=starts,
+    )
+
+
+# ======================================================================
+# 2.  Parallel Parking
+# ======================================================================
+
+def parallel_parking_mpc(n_starts: int | None = None):
+    """Ego vehicle parallel-parks between two stationary vehicles.
+
+    Paper: 66 start positions at 0.2 m spacing.
+    """
+    car_l, car_w = 4.0, 1.7
+
+    # Two parked cars along the curb (y = 0 is the curb line)
+    gap = car_l + 1.4           # length of available space (5.4 m)
+    front_car = _box(gap / 2 + car_l / 2 + 0.2, car_w / 2,
+                     car_l / 2, car_w / 2)
+    rear_car  = _box(-(gap / 2 + car_l / 2 + 0.2), car_w / 2,
+                     car_l / 2, car_w / 2)
+
+    # Curb
+    curb = _box(0.0, -0.15, gap + car_l + 2.0, 0.15)
+
+    obstacles = [front_car, rear_car, curb]
+
+    # Goal: centred in the gap
+    goal = np.array([0.0, car_w / 2, 0.0, 0.0, 0.0])
+
+    # Start positions (in the lane beside the gap)
+    lane_y = car_w + 1.0       # ~2.7 m from curb
+    if n_starts is None or n_starts <= 1:
+        starts = [np.array([-4.0, lane_y, 0.0, 0.0, 0.0])]
+    else:
+        xs = np.linspace(-6.0, 3.0, n_starts)
+        starts = [np.array([x, lane_y, 0.0, 0.0, 0.0]) for x in xs]
+
+    return dict(
+        name="Parallel Parking",
+        obstacles=obstacles,
+        start=starts[0],
+        goal=goal,
+        starts=starts,
+    )
+
+
+# ======================================================================
+# 3.  Polygon Obstacle Avoidance
+# ======================================================================
+
+def polygon_obstacle():
+    """Navigate through a tight course with polygon-shaped obstacles.
+
+    Staggered rectangular obstacles force the vehicle to weave
+    left-right through a chicane.  Clearances are tight but feasible
+    for the 1.7 m wide rectangle.
+    """
+    # Obstacles alternate above / below the path at +/- 2.0 m offset
+    obs1 = _box( 2.0,  2.0, 1.2, 0.8)
+    obs2 = _box( 6.0, -2.0, 0.8, 1.2)
+    obs3 = _box(10.0,  2.0, 1.0, 1.0, theta=np.pi / 6)
+
+    # Corridor walls at +/- 4 m
+    wall_top = _box(6.0,  4.25, 10.0, 0.25)
+    wall_bot = _box(6.0, -4.25, 10.0, 0.25)
+
+    obstacles = [obs1, obs2, obs3, wall_top, wall_bot]
+
+    start = np.array([-2.0, 0.0, 0.0, 0.0, 0.0])
+    goal  = np.array([14.0, 0.0, 0.0, 0.0, 0.0])
+
+    return dict(
+        name="Polygon Obstacle Avoidance",
+        obstacles=obstacles,
+        start=start,
+        goal=goal,
+        starts=[start],
+    )
+
+
+# ======================================================================
+# 4.  Circle Obstacle Avoidance
+# ======================================================================
+
+def circle_obstacle():
+    """Same chicane layout but with circular obstacles (16-gon approx)."""
+    obs1 = _regular_polygon( 2.0,  2.0, 0.8)
+    obs2 = _regular_polygon( 6.0, -2.0, 1.0)
+    obs3 = _regular_polygon(10.0,  2.0, 0.7)
+
+    # Corridor walls
+    wall_top = _box(6.0,  4.25, 10.0, 0.25)
+    wall_bot = _box(6.0, -4.25, 10.0, 0.25)
+
+    obstacles = [obs1, obs2, obs3, wall_top, wall_bot]
+
+    start = np.array([-2.0, 0.0, 0.0, 0.0, 0.0])
+    goal  = np.array([14.0, 0.0, 0.0, 0.0, 0.0])
+
+    return dict(
+        name="Circle Obstacle Avoidance",
+        obstacles=obstacles,
+        start=start,
+        goal=goal,
+        starts=[start],
+    )
+
+
+# ======================================================================
+# Registry — all MPC scenarios
+# ======================================================================
+
+ALL_MPC_SCENARIOS = {
+    "reverse_parking":  reverse_parking,
+    "parallel_parking": parallel_parking_mpc,
+    "polygon_obstacle": polygon_obstacle,
+    "circle_obstacle":  circle_obstacle,
+}
+
+
+# ======================================================================
+# Legacy demo scenarios (circle-approximation failure)
+# ======================================================================
+
+def narrow_corridor(gap: float = 2.2):
+    """Two long parallel walls with a gap barely wider than the vehicle."""
+    wall_len, wall_thick = 16.0, 0.5
+    half_gap = gap / 2.0
+    top_wall = _box(8.0,  half_gap + wall_thick / 2, wall_len / 2, wall_thick / 2)
+    bot_wall = _box(8.0, -half_gap - wall_thick / 2, wall_len / 2, wall_thick / 2)
+    start = np.array([1.0, 0.0, 0.0, 0.0, 0.0])
+    goal  = np.array([15.0, 0.0, 0.0, 0.0, 0.0])
+    xs = np.linspace(1.0, 15.0, 60)
+    waypoints = np.column_stack([xs, np.zeros_like(xs), np.zeros_like(xs)])
+    return dict(name="Narrow Corridor", walls=[top_wall, bot_wall],
+                start=start, goal=goal, waypoints=waypoints)
+
+
+def tight_gap(gap: float = 2.2):
+    """Two large square obstacles leaving a gap."""
+    obs_size = 3.0
+    half_gap = gap / 2.0
+    left_obs  = _box(0.0,  half_gap + obs_size / 2, obs_size / 2, obs_size / 2)
+    right_obs = _box(0.0, -half_gap - obs_size / 2, obs_size / 2, obs_size / 2)
+    start = np.array([-8.0, 0.0, 0.0, 0.0, 0.0])
+    goal  = np.array([ 8.0, 0.0, 0.0, 0.0, 0.0])
+    xs = np.linspace(-8.0, 8.0, 60)
+    waypoints = np.column_stack([xs, np.zeros_like(xs), np.zeros_like(xs)])
+    return dict(name="Tight Gap", walls=[left_obs, right_obs],
+                start=start, goal=goal, waypoints=waypoints)
+
+
+def parallel_parking():
+    """Drive beside parked cars (legacy demo)."""
+    car_len, car_w = 4.0, 1.7
+    parked1 = _box(-5.0, 0.0, car_len / 2, car_w / 2)
+    parked2 = _box( 0.0, 0.0, car_len / 2, car_w / 2)
+    parked3 = _box( 5.0, 0.0, car_len / 2, car_w / 2)
+    lane_y = car_w / 2 + 0.85 + 0.30
+    curb_y = lane_y + car_w / 2 + 0.5 + 0.25
+    curb   = _box(0.0, curb_y, 12.0, 0.25)
+    start = np.array([-10.0, lane_y, 0.0, 0.0, 0.0])
+    goal  = np.array([ 10.0, lane_y, 0.0, 0.0, 0.0])
+    xs = np.linspace(-10.0, 10.0, 60)
+    waypoints = np.column_stack([xs, np.full_like(xs, lane_y), np.zeros_like(xs)])
+    return dict(name="Driving Beside Parked Cars",
+                walls=[parked1, parked2, parked3, curb],
+                start=start, goal=goal, waypoints=waypoints)
