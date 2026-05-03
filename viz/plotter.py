@@ -207,8 +207,8 @@ def plot_trajectory(scenario: dict, sim_result, cfg: VehicleConfig,
     ax.set_facecolor(_BG)
     ax.set_aspect("equal")
 
-    status = "✅ Success" if sim_result.success else (
-             "💥 Collision" if sim_result.collision else "⏱ Timeout")
+    status = "Success" if sim_result.success else (
+             "Collision" if sim_result.collision else "Timeout")
     ax.set_title(f"{scenario['name']} — {status}", fontsize=14, fontweight="bold")
 
     # Draw obstacles

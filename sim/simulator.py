@@ -130,7 +130,7 @@ def _wrap_angle(a: float) -> float:
 
 def run_episode(solver, dynamics, scenario: dict,
                 x0: np.ndarray, cfg: VehicleConfig,
-                max_steps: int = 200) -> SimResult:
+                max_steps: int = 3000) -> SimResult:
     """Run one closed-loop MPC episode.
 
     Parameters

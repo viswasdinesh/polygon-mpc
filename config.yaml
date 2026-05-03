@@ -1,7 +1,8 @@
 vehicle:
-  wheelbase: 2.5          # m
-  length: 4.0             # m
-  width:  1.7             # m
+  wheelbase: 2.5          # m  (l_f in paper)
+  length: 4.0             # m  (l_car)
+  width:  1.7             # m  (w_car)
+  rear_overhang: 0.8      # m  (l_roh)
   vel_limit: 2.0          # m/s
   steer_ang_limit: 0.70   # rad
   
@@ -10,14 +11,22 @@ control:
   steer_rate_lim: 6.28    # rad/s
 
 mpc:
-  dt: 0.05
-  horizon: 20
-  max_steps: 500
-  safety_margin: 0.05      # m  (d_margin from paper)
-  acc_limit: 1.0            # m/s^2
-  steer_rate_lim: 6.28      # rad/s
+  dt: 0.2                   # s  (Delta_tau = Delta_t = 0.2s)
+  horizon: 30               # N = 20 steps => 4s lookahead
+  max_steps: 10000             # max simulation steps per episode
+  safety_margin: 0.05        # m  (d_margin from paper)
+  acc_limit: 1.0             # m/s^2  (v_dot_lim)
+  steer_rate_lim: 6.28       # rad/s  (delta_dot_lim)
+  method: msde               # 'msde' or 'svm'  (paper Section IV)
+  max_cpu_time_msde: 1000.0    # s  IPOPT time budget for MSDE solves
+  svm_eps: 1.0e-6            # epsilon for SVM constraint (Eq. 18)
+  svm_alpha: 1.0e-4          # alpha for SVM regulariser (Eq. 20)
 
+# -----------------------------------------------------------------------
+# Cost function weights  (Table I of arXiv 2505.04935)
+# -----------------------------------------------------------------------
 cost:
+  # Default weights (used for obstacle avoidance scenarios)
   Q:
     x: 10.0
     y: 10.0
@@ -33,3 +42,38 @@ cost:
     v: 1.0
     theta: 5.0
     delta: 1.0
+
+  # Per-scenario overrides matching Table I of the paper
+  paper_scenarios:
+    reverse_parking:
+      Q:
+        x: 0.25
+        y: 0.25
+        v: 0.05
+        theta: 1.0
+        delta: 0.05
+      R:
+        a: 0.2
+        delta_dot: 20.0
+      Q_terminal:
+        x: 30.0
+        y: 30.0
+        v: 15.0
+        theta: 60.0
+        delta: 15.0
+    parallel_parking:
+      Q:
+        x: 0.5
+        y: 0.5
+        v: 0.05
+        theta: 0.5
+        delta: 0.05
+      R:
+        a: 0.2
+        delta_dot: 20.0
+      Q_terminal:
+        x: 800.0
+        y: 800.0
+        v: 20.0
+        theta: 400.0
+        delta: 20.0

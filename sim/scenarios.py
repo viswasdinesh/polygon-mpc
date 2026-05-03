@@ -3,8 +3,8 @@ Paper-faithful simulation scenarios (arXiv 2505.04935).
 
 Scenarios
 ---------
-1. reverse_parking   — back into a spot between parked cars
-2. parallel_parking  — squeeze into a parallel slot
+1. reverse_parking   — back into a spot between parked cars (105 starts)
+2. parallel_parking  — squeeze into a parallel slot (66 starts)
 3. polygon_obstacle  — navigate through polygon obstacles in tight space
 4. circle_obstacle   — same layout but with circular (16-gon) obstacles
 
@@ -35,7 +35,7 @@ def _regular_polygon(cx, cy, r, n=16):
 
 
 # ======================================================================
-# 1.  Reverse Parking
+# 1.  Reverse Parking  (Paper Fig. 6 left)
 # ======================================================================
 
 def reverse_parking(n_starts: int | None = None):
@@ -49,7 +49,8 @@ def reverse_parking(n_starts: int | None = None):
     ----------
     n_starts : int or None
         Number of uniformly-spaced start positions.
-        None → single representative start.
+        None → 105 starts (paper default).
+        1   → single representative start.
     """
     # Parked-car dimensions (same as ego)
     car_l, car_w = 4.0, 1.7
@@ -72,14 +73,16 @@ def reverse_parking(n_starts: int | None = None):
 
     obstacles = [parked_left, parked_right, back_wall]
 
-    # Goal: centred in slot, heading = -π/2 (nose up in paper convention)
-    goal = np.array([0.0, -car_l / 2, 0.0, -np.pi / 2, 0.0])
+    # Goal: centred in slot, heading = π/2 (nose up, so it backs into the spot)
+    goal = np.array([0.0, -car_l / 2, 0.0, np.pi / 2, 0.0])
 
     # Start positions (on the road above the slot)
-    if n_starts is None or n_starts <= 1:
-        starts = [np.array([3.0, 3.0, 0.0, np.pi, 0.0])]
+    if n_starts is not None and n_starts <= 1:
+        starts = [np.array([0.0, 3.0, 0.0, np.pi, 0.0])]
     else:
-        xs = np.linspace(-3.0, 7.0, n_starts)
+        # Paper default: 105 starts at 0.5m spacing
+        n = n_starts if n_starts is not None else 105
+        xs = np.linspace(-26.0, 26.0, n)
         starts = [np.array([x, 3.0, 0.0, np.pi, 0.0]) for x in xs]
 
     return dict(
@@ -92,7 +95,7 @@ def reverse_parking(n_starts: int | None = None):
 
 
 # ======================================================================
-# 2.  Parallel Parking
+# 2.  Parallel Parking  (Paper Fig. 6 right)
 # ======================================================================
 
 def parallel_parking_mpc(n_starts: int | None = None):
@@ -119,10 +122,12 @@ def parallel_parking_mpc(n_starts: int | None = None):
 
     # Start positions (in the lane beside the gap)
     lane_y = car_w + 1.0       # ~2.7 m from curb
-    if n_starts is None or n_starts <= 1:
-        starts = [np.array([-4.0, lane_y, 0.0, 0.0, 0.0])]
+    if n_starts is not None and n_starts <= 1:
+        starts = [np.array([-6.0, lane_y, 0.0, 0.0, 0.0])]
     else:
-        xs = np.linspace(-6.0, 3.0, n_starts)
+        # Paper default: 66 starts at 0.2m spacing
+        n = n_starts if n_starts is not None else 66
+        xs = np.linspace(-6.5, 6.5, n)
         starts = [np.array([x, lane_y, 0.0, 0.0, 0.0]) for x in xs]
 
     return dict(
@@ -135,7 +140,7 @@ def parallel_parking_mpc(n_starts: int | None = None):
 
 
 # ======================================================================
-# 3.  Polygon Obstacle Avoidance
+# 3.  Polygon Obstacle Avoidance  (Paper Fig. 7 bottom-left)
 # ======================================================================
 
 def polygon_obstacle():
@@ -145,10 +150,10 @@ def polygon_obstacle():
     left-right through a chicane.  Clearances are tight but feasible
     for the 1.7 m wide rectangle.
     """
-    # Obstacles alternate above / below the path at +/- 2.0 m offset
+    # Obstacles alternate above / below the path
     obs1 = _box( 2.0,  2.0, 1.2, 0.8)
-    obs2 = _box( 6.0, -2.0, 0.8, 1.2)
-    obs3 = _box(10.0,  2.0, 1.0, 1.0, theta=np.pi / 6)
+    obs2 = _box( 6.0, -2.5, 0.8, 1.2)
+    obs3 = _box(12.0,  2.5, 1.0, 1.0, theta=np.pi / 6)
 
     # Corridor walls at +/- 4 m
     wall_top = _box(6.0,  4.25, 10.0, 0.25)
@@ -156,7 +161,7 @@ def polygon_obstacle():
 
     obstacles = [obs1, obs2, obs3, wall_top, wall_bot]
 
-    start = np.array([-2.0, 0.0, 0.0, 0.0, 0.0])
+    start = np.array([-4.0, 0.0, 0.0, 0.0, 0.0])
     goal  = np.array([14.0, 0.0, 0.0, 0.0, 0.0])
 
     return dict(
@@ -169,14 +174,14 @@ def polygon_obstacle():
 
 
 # ======================================================================
-# 4.  Circle Obstacle Avoidance
+# 4.  Circle Obstacle Avoidance  (Paper Fig. 7 bottom-right)
 # ======================================================================
 
 def circle_obstacle():
     """Same chicane layout but with circular obstacles (16-gon approx)."""
     obs1 = _regular_polygon( 2.0,  2.0, 0.8)
-    obs2 = _regular_polygon( 6.0, -2.0, 1.0)
-    obs3 = _regular_polygon(10.0,  2.0, 0.7)
+    obs2 = _regular_polygon( 6.0, -2.5, 1.0)
+    obs3 = _regular_polygon(12.0,  2.5, 0.7)
 
     # Corridor walls
     wall_top = _box(6.0,  4.25, 10.0, 0.25)
@@ -184,7 +189,7 @@ def circle_obstacle():
 
     obstacles = [obs1, obs2, obs3, wall_top, wall_bot]
 
-    start = np.array([-2.0, 0.0, 0.0, 0.0, 0.0])
+    start = np.array([-4.0, 0.0, 0.0, 0.0, 0.0])
     goal  = np.array([14.0, 0.0, 0.0, 0.0, 0.0])
 
     return dict(
