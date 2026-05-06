@@ -34,6 +34,15 @@ def _regular_polygon(cx, cy, r, n=16):
                             cy + r * np.sin(angles)])
 
 
+def _circle(cx, cy, r):
+    """Return a circular obstacle descriptor for true circle obstacles."""
+    return {
+        "type": "circle",
+        "center": np.array([cx, cy], dtype=float),
+        "radius": float(r),
+    }
+
+
 # ======================================================================
 # 1.  Reverse Parking  (Paper Fig. 6 left)
 # ======================================================================
@@ -74,7 +83,7 @@ def reverse_parking(n_starts: int | None = None):
     obstacles = [parked_left, parked_right, back_wall]
 
     # Goal: centred in slot, heading = π/2 (nose up, so it backs into the spot)
-    goal = np.array([0.0, -car_l / 2, 0.0, np.pi / 2, 0.0])
+    goal = np.array([0.0, slot_cy, 0.0, np.pi / 2, 0.0])
 
     # Start positions (on the road above the slot)
     if n_starts is not None and n_starts <= 1:
@@ -153,7 +162,7 @@ def polygon_obstacle():
     # Obstacles alternate above / below the path
     obs1 = _box( 2.0,  2.0, 1.2, 0.8)
     obs2 = _box( 6.0, -2.5, 0.8, 1.2)
-    obs3 = _box(12.0,  2.5, 1.0, 1.0, theta=np.pi / 6)
+    obs3 = _box(12.0,  1.0, 1.0, 1.0, theta=np.pi / 6)
 
     # Corridor walls at +/- 4 m
     wall_top = _box(6.0,  4.25, 10.0, 0.25)
@@ -162,7 +171,7 @@ def polygon_obstacle():
     obstacles = [obs1, obs2, obs3, wall_top, wall_bot]
 
     start = np.array([-4.0, 0.0, 0.0, 0.0, 0.0])
-    goal  = np.array([14.0, 0.0, 0.0, 0.0, 0.0])
+    goal  = np.array([15.0, -0.3, 0.0, 0.0, 0.0])
 
     return dict(
         name="Polygon Obstacle Avoidance",
@@ -178,12 +187,16 @@ def polygon_obstacle():
 # ======================================================================
 
 def circle_obstacle():
-    """Same chicane layout but with circular obstacles (16-gon approx)."""
-    obs1 = _regular_polygon( 2.0,  2.0, 0.8)
-    obs2 = _regular_polygon( 6.0, -2.5, 1.0)
-    obs3 = _regular_polygon(12.0,  2.5, 0.7)
+    """Same chicane layout but with true circular obstacles.
 
-    # Corridor walls
+    This matches the paper's circular-obstacle scenario, using actual circle
+    primitives instead of polygon approximations.
+    """
+    obs1 = _circle(2.0,  2.0, 0.5)
+    obs2 = _circle(6.0, -2.5, 0.4)
+    obs3 = _circle(12.0, 1.5, 0.8)
+
+    # Corridor walls remain polygonal
     wall_top = _box(6.0,  4.25, 10.0, 0.25)
     wall_bot = _box(6.0, -4.25, 10.0, 0.25)
 

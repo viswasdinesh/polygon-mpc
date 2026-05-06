@@ -3,11 +3,13 @@
 Polygon-MPC Simulator  (arXiv 2505.04935)
 ==========================================
 
-Two modes:
-    demo  — circle-vs-rectangle conservatism demo (legacy)
-    mpc   — closed-loop MPC with SVM/MSDE collision avoidance (paper scenarios)
+Two modes
+---------
+demo    Circle-vs-rectangle conservatism demo (legacy).
+mpc     Closed-loop MPC with SVM or MSDE collision avoidance.
 
-Usage:
+Usage
+-----
     python src/main.py --mode demo
     python src/main.py --mode mpc
     python src/main.py --mode mpc --scenario reverse_parking --single
@@ -15,16 +17,18 @@ Usage:
     python src/main.py --mode mpc --method msde --scenario parallel_parking
 """
 
-import sys
-import pathlib
+from __future__ import annotations
+
 import argparse
+import pathlib
+import sys
 from copy import deepcopy
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import yaml
 import numpy as np
+import yaml
 import matplotlib
 matplotlib.use("Agg")
 
@@ -42,23 +46,27 @@ from viz.plotter import (
 )
 
 
+# ---------------------------------------------------------------------------
+# Config helpers
+# ---------------------------------------------------------------------------
+
 def _paper_vehicle_cfg(raw_vehicle: dict) -> dict:
-    vehicle_cfg = deepcopy(raw_vehicle)
-    vehicle_cfg.setdefault("rear_overhang", 0.8)
-    vehicle_cfg["vel_limit"] = 2.0
-    vehicle_cfg["steer_ang_limit"] = 0.70
-    return vehicle_cfg
+    cfg = deepcopy(raw_vehicle)
+    cfg.setdefault("rear_overhang", 0.8)
+    cfg["vel_limit"]       = 2.0
+    cfg["steer_ang_limit"] = 0.70
+    return cfg
 
 
 def _paper_mpc_cfg(raw_mpc: dict, method: str | None = None) -> dict:
-    mpc_cfg = deepcopy(raw_mpc)
-    mpc_cfg["dt"] = 0.2
-    mpc_cfg["safety_margin"] = 0.05
-    mpc_cfg["acc_limit"] = 1.0
-    mpc_cfg["steer_rate_lim"] = 6.28
+    cfg = deepcopy(raw_mpc)
+    cfg["dt"]              = 0.2
+    cfg["safety_margin"]   = 0.05
+    cfg["acc_limit"]       = 1.0
+    cfg["steer_rate_lim"]  = 6.28
     if method is not None:
-        mpc_cfg["method"] = method
-    return mpc_cfg
+        cfg["method"] = method
+    return cfg
 
 
 def _paper_cost_cfg(raw_cost: dict, scenario_name: str) -> dict:
@@ -66,44 +74,24 @@ def _paper_cost_cfg(raw_cost: dict, scenario_name: str) -> dict:
     return deepcopy(paper_costs.get(scenario_name, raw_cost))
 
 
-def _paper_completion_time_seconds(result, dt: float) -> float:
-    return result.n_steps * dt
+# ---------------------------------------------------------------------------
+# Demo mode
+# ---------------------------------------------------------------------------
 
-
-def _paper_sct(results, dt: float) -> float:
-    if not results:
-        return 0.0
-    completion_times = [_paper_completion_time_seconds(r, dt) for r in results]
-    min_time = min(completion_times)
-    total = 0.0
-    for r, completion_time in zip(results, completion_times):
-        if r.success:
-            total += min_time / max(completion_time, 1e-9)
-    return total / len(results)
-
-
-# ------------------------------------------------------------------
-# Demo mode (legacy)
-# ------------------------------------------------------------------
-
-def run_demo(raw_cfg, cfg, out_dir):
+def run_demo(raw_cfg: dict, cfg: VehicleConfig, out_dir: pathlib.Path) -> None:
     print("═══ Demo mode: Circle-vs-Rectangle Comparison ═══\n")
     print(f"Vehicle: {cfg.length} × {cfg.width} m")
-    print(f"Circumscribing circle radius: {cfg.circ_radius:.3f} m "
-          f"(diameter {2*cfg.circ_radius:.3f} m)\n")
+    print(f"Circumscribing radius: {cfg.circ_radius:.3f} m  "
+          f"(diameter {2 * cfg.circ_radius:.3f} m)\n")
 
     scenarios = [narrow_corridor(), tight_gap(), parallel_parking()]
-
     for sc in scenarios:
         print(f"▶ Scenario: {sc['name']}")
         waypoints = sc["waypoints"]
-        result = check_collisions(waypoints, sc["walls"], cfg)
-        n_rect = sum(result.rect_collisions)
-        n_circ = sum(result.circ_collisions)
-        total  = len(waypoints)
-        print(f"    Rectangle collisions : {n_rect}/{total}")
-        print(f"    Circle   collisions  : {n_circ}/{total}")
-
+        result    = check_collisions(waypoints, sc["walls"], cfg)
+        total     = len(waypoints)
+        print(f"    Rectangle collisions : {sum(result.rect_collisions)}/{total}")
+        print(f"    Circle   collisions  : {sum(result.circ_collisions)}/{total}")
         slug = sc["name"].lower().replace(" ", "_")
         plot_comparison(sc, waypoints, result, cfg,
                         save_path=str(out_dir / f"{slug}.png"), stride=2)
@@ -113,27 +101,31 @@ def run_demo(raw_cfg, cfg, out_dir):
     print(f"\n✅  Demo figures saved to {out_dir}")
 
 
-# ------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # MPC mode
-# ------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 
-def run_mpc(raw_cfg, cfg, out_dir, scenario_name=None, single=False,
-            method=None):
+def run_mpc(
+    raw_cfg: dict,
+    cfg: VehicleConfig,
+    out_dir: pathlib.Path,
+    scenario_name: str | None = None,
+    single: bool = False,
+    method: str | None = None,
+) -> None:
     method_name = method or raw_cfg["mpc"].get("method", "msde")
     print(f"═══ MPC mode: {method_name.upper()} collision avoidance ═══\n")
 
     vehicle_cfg = _paper_vehicle_cfg(raw_cfg["vehicle"])
-    mpc_cfg = _paper_mpc_cfg(raw_cfg["mpc"], method=method_name)
+    mpc_cfg     = _paper_mpc_cfg(raw_cfg["mpc"], method=method_name)
+    dt          = float(mpc_cfg["dt"])
+    max_steps   = int(mpc_cfg.get("max_steps", 200))
 
-    # Build dynamics once; weights are selected per scenario to match Table I.
-    dynamics = BicycleKinematics(mpc_cfg["dt"], vehicle_cfg["wheelbase"])
+    dynamics = BicycleKinematics(dt, vehicle_cfg["wheelbase"])
 
-    max_steps = mpc_cfg.get("max_steps", 3000)
-
-    # Choose scenarios
     if scenario_name:
         if scenario_name not in ALL_MPC_SCENARIOS:
-            print(f"Unknown scenario: {scenario_name}")
+            print(f"Unknown scenario: '{scenario_name}'")
             print(f"Available: {list(ALL_MPC_SCENARIOS.keys())}")
             sys.exit(1)
         names = [scenario_name]
@@ -144,90 +136,85 @@ def run_mpc(raw_cfg, cfg, out_dir, scenario_name=None, single=False,
 
     for name in names:
         sc_fn = ALL_MPC_SCENARIOS[name]
-        sc = sc_fn(n_starts=1) if single and "n_starts" in sc_fn.__code__.co_varnames else sc_fn()
+        sc    = (sc_fn(n_starts=1)
+                 if single and "n_starts" in sc_fn.__code__.co_varnames
+                 else sc_fn())
+
+        n_starts = len(sc.get("starts", [sc["start"]]))
         print(f"\n▶ Scenario: {sc['name']}  ({method_name.upper()})")
-        print(f"  Obstacles: {len(sc['obstacles'])}  |  Starts: {len(sc.get('starts', [sc['start']]))}")
+        print(f"  Obstacles: {len(sc['obstacles'])}  |  Starts: {n_starts}")
 
         cost_cfg = {"cost": _paper_cost_cfg(raw_cfg["cost"], name)}
         Q, R, Sf = load_weights(cost_cfg)
-        solver = MPCSolver(dynamics, Q, R, Sf, vehicle_cfg, mpc_cfg)
+        solver   = MPCSolver(dynamics, Q, R, Sf, vehicle_cfg, mpc_cfg)
 
-        sr = run_scenario(solver, dynamics, sc, cfg, max_steps)
+        # Pass dt so ScenarioResult.sct computes in seconds (paper eq. 27)
+        sr = run_scenario(solver, dynamics, sc, cfg, max_steps, dt=dt)
         all_results.append(sr)
 
-        # Plot the first (or best) trajectory
-        best = None
-        for r in sr.results:
-            if r.success:
-                best = r
-                break
-        if best is None:
-            best = sr.results[0]
-
-        slug = f"{method_name}_{name}"
+        best = next((r for r in sr.results if r.success), sr.results[0])
         plot_trajectory(sc, best, cfg,
-                        save_path=str(out_dir / f"mpc_{slug}.png"))
+                        save_path=str(out_dir / f"mpc_{method_name}_{name}.png"))
 
-        # Summary
-        completion_times = [_paper_completion_time_seconds(r, mpc_cfg["dt"]) for r in sr.results]
-        solve_times = [t for r in sr.results for t in r.solve_times]
-        avg_solve_ms = np.mean(solve_times) * 1000 if solve_times else 0.0
-        max_solve_ms = np.max(solve_times) * 1000 if solve_times else 0.0
-        print(f"  Success rate: {sr.success_rate:.0%}  "
-              f"({sr.n_success}/{sr.n_episodes})")
-        print(f"  SCT: {_paper_sct(sr.results, mpc_cfg['dt']):.3f}")
-        print(f"  Completion time: {min(completion_times, default=0.0):.3f}s best, "
-              f"{max(completion_times, default=0.0):.3f}s worst")
-        print(f"  Solve time: {avg_solve_ms:.1f} ms avg, {max_solve_ms:.1f} ms max")
+        comp_times    = [r.n_steps * dt for r in sr.results]
+        all_solve_t   = [t for r in sr.results for t in r.solve_times]
+        avg_ms = np.mean(all_solve_t) * 1e3 if all_solve_t else 0.0
+        max_ms = np.max(all_solve_t)  * 1e3 if all_solve_t else 0.0
+        print(f"  Success rate   : {sr.success_rate:.0%}  ({sr.n_success}/{sr.n_episodes})")
+        print(f"  SCT            : {sr.sct:.3f}")
+        print(f"  Completion time: {min(comp_times, default=0.0):.1f} s best, "
+              f"{max(comp_times, default=0.0):.1f} s worst")
+        print(f"  Solve time     : {avg_ms:.1f} ms avg, {max_ms:.1f} ms max")
 
-    # Timing plot
     if all_results:
         plot_solve_times(all_results,
                          save_path=str(out_dir / f"mpc_{method_name}_solve_times.png"))
 
-    # Summary table
-    print("\n" + "=" * 60)
-    print(f"{'Scenario':<28} {'Success':>8} {'SCT':>8} {'Avg(ms)':>10} {'Max(ms)':>10}")
-    print("-" * 60)
+    print("\n" + "=" * 65)
+    print(f"{'Scenario':<28} {'SR':>5} {'SCT':>6} {'Avg ms':>8} {'Max ms':>8}")
+    print("-" * 65)
     for sr in all_results:
-        all_times = [t for r in sr.results for t in r.solve_times]
-        avg_t = np.mean(all_times) * 1000 if all_times else 0
-        max_t = np.max(all_times) * 1000 if all_times else 0
-        paper_sct = _paper_sct(sr.results, mpc_cfg["dt"])
-        print(f"{sr.name:<28} {sr.success_rate:>7.0%} {paper_sct:>8.3f} "
-              f"{avg_t:>10.1f} {max_t:>10.1f}")
-    print("=" * 60)
-    print(f"\n✅  MPC results saved to {out_dir}")
+        all_t = [t for r in sr.results for t in r.solve_times]
+        avg_t = np.mean(all_t) * 1e3 if all_t else 0.0
+        max_t = np.max(all_t)  * 1e3 if all_t else 0.0
+        print(f"{sr.name:<28} {sr.success_rate:>4.0%}  {sr.sct:>6.3f}"
+              f"  {avg_t:>8.1f}  {max_t:>8.1f}")
+    print("=" * 65)
+    print(f"\n✅  Results saved to {out_dir}")
 
 
-# ------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # CLI
-# ------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Polygon-MPC Simulator (arXiv 2505.04935)")
-    parser.add_argument("--mode", choices=["demo", "mpc"], default="demo",
-                        help="demo = circle-vs-rect comparison; mpc = full MPC sim")
-    parser.add_argument("--method", type=str, default=None,
-                        choices=["svm", "msde"],
+        description="Polygon-MPC Simulator (arXiv 2505.04935)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    parser.add_argument("--mode",     choices=["demo", "mpc"], default="demo")
+    parser.add_argument("--method",   choices=["svm", "msde"], default=None,
                         help="Collision avoidance method (default from config)")
     parser.add_argument("--scenario", type=str, default=None,
-                        help="Run a single MPC scenario by name")
-    parser.add_argument("--single", action="store_true",
-                        help="Only run 1 start position per scenario")
+                        help="Run a single scenario by name")
+    parser.add_argument("--single",   action="store_true",
+                        help="Run only 1 start position per scenario")
     args = parser.parse_args()
 
     cfg_path = ROOT / "config.yaml"
+    if not cfg_path.exists():
+        print(f"ERROR: config.yaml not found at {cfg_path}")
+        sys.exit(1)
     with open(cfg_path) as f:
         raw = yaml.safe_load(f)
 
-    v = raw["vehicle"]
+    v   = raw["vehicle"]
     cfg = VehicleConfig(
-        length=v["length"],
-        width=v["width"],
-        wheelbase=v["wheelbase"],
-        rear_overhang=v.get("rear_overhang", 0.8),
+        length       = float(v["length"]),
+        width        = float(v["width"]),
+        wheelbase    = float(v["wheelbase"]),
+        rear_overhang= float(v.get("rear_overhang", 0.8)),
     )
 
     out_dir = ROOT / "results"

@@ -1,23 +1,31 @@
 """
-CasADi / IPOPT MPC solver implementing arXiv 2505.04935.
+CasADi / IPOPT MPC solver — arXiv 2505.04935 (paper-faithful).
 
-Full NLP-based MPC solver with:
-* Kinematic Bicycle Model dynamics constraints (Eq. 2)
-* Quadratic stage + terminal cost (Eq. 4)
-* Box constraints on states and inputs (Eq. 3)
-* Collision-avoidance constraints — SVM (Sec IV-A) or MSDE (Sec IV-B)
-* IPOPT interior-point solver [25]
-* Warm-starting between MPC cycles
+Optimal control problem solved at every MPC step (eq. 7–12):
 
-The NLP is built once per obstacle set and cached.  Only the x0 and
-x_ref parameters change between calls, so IPOPT warm-starts from the
-previous solution — dramatically reducing solve times after the first call.
+    min   Φ(x_N) + Σ_{k=0}^{N-1} L(x_k, u_k, u_{k-1})
+    s.t.  x_{k+1} = f(x_k, u_k)          [KBM dynamics, eq. 3]
+          x_min ≤ x_k ≤ x_max             [state bounds, eq. 10]
+          u_min ≤ u_k ≤ u_max             [input bounds, eq. 11]
+          collision-avoidance constraints  [eq. 12, Section IV]
+
+Stage cost (eq. 6):
+    L = (x−x_ref)ᵀ Q (x−x_ref) + (u_k − u_{k−1})ᵀ R (u_k − u_{k−1})
+    Note: R penalises Δu = u_k − u_{k-1}, NOT raw u_k.
+
+Terminal cost (eq. 5):
+    Φ = (x_N − x_ref)ᵀ Sf (x_N − x_ref)
+
+Solver: IPOPT interior-point (ref [25] in paper).
+NLP is built once per obstacle set and warm-started between MPC cycles.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
-import time
 import io
 import sys
+import time
 
 import casadi as ca
 import numpy as np
@@ -27,11 +35,13 @@ from .constraints import (
     compute_ego_vertices_sym,
     msde_constraints,
     svm_constraints,
+    circle_obstacle_constraints,
 )
 
 
 @dataclass
 class SolveInfo:
+    """Metadata returned alongside each optimal control sequence."""
     solve_time: float
     converged: bool
 
@@ -41,18 +51,26 @@ def _wrap_angle(angle: float) -> float:
 
 
 class MPCSolver:
-    """NLP-based MPC solver with polygon-aware collision avoidance.
+    """NLP-based MPC with polygon-aware collision avoidance.
 
     Parameters
     ----------
-    dynamics : BicycleKinematics
-    Q, R, Sf : weight matrices (numpy)
-    vehicle_cfg : dict with length, width, wheelbase, rear_overhang, etc.
-    mpc_cfg : dict with dt, horizon, safety_margin, acc_limit, steer_rate_lim, method
+    dynamics    : BicycleKinematics — used for warm-start rollouts
+    Q, R, Sf    : weight matrices (numpy diagonal arrays)
+    vehicle_cfg : dict — length, width, wheelbase, rear_overhang, limits
+    mpc_cfg     : dict — dt, horizon, safety_margin, acc_limit,
+                         steer_rate_lim, method ('msde' or 'svm')
     """
 
-    def __init__(self, dynamics: BicycleKinematics, Q: np.ndarray, R: np.ndarray,
-                 Sf: np.ndarray, vehicle_cfg: dict, mpc_cfg: dict):
+    def __init__(
+        self,
+        dynamics: BicycleKinematics,
+        Q: np.ndarray,
+        R: np.ndarray,
+        Sf: np.ndarray,
+        vehicle_cfg: dict,
+        mpc_cfg: dict,
+    ) -> None:
         self.dynamics = dynamics
         self.Q = Q
         self.R = R
@@ -60,176 +78,243 @@ class MPCSolver:
         self.vehicle_cfg = vehicle_cfg
         self.mpc_cfg = mpc_cfg
 
-        self.N = int(mpc_cfg.get("horizon", 20))
-        self.dt = float(mpc_cfg.get("dt", 0.2))
-        self.L = float(vehicle_cfg.get("wheelbase", 2.5))
+        self.N   = int(mpc_cfg.get("horizon", 20))
+        self.dt  = float(mpc_cfg.get("dt", 0.2))
+        self.L   = float(vehicle_cfg.get("wheelbase", 2.5))
 
-        self.acc_limit = float(mpc_cfg.get("acc_limit", 1.0))
-        self.steer_rate_lim = float(mpc_cfg.get("steer_rate_lim", 6.28))
-        self.steer_ang_limit = float(vehicle_cfg.get("steer_ang_limit", 0.7))
-        self.vel_limit = float(vehicle_cfg.get("vel_limit", 2.0))
-        self.d_margin = float(mpc_cfg.get("safety_margin", 0.05))
-        self.method = mpc_cfg.get("method", "msde").lower()
+        self.acc_limit       = float(mpc_cfg.get("acc_limit", 1.0))
+        self.steer_rate_lim  = float(mpc_cfg.get("steer_rate_lim", 6.28))
+        self.steer_ang_limit = float(vehicle_cfg.get("steer_ang_limit", 0.70))
+        self.vel_limit       = float(vehicle_cfg.get("vel_limit", 2.0))
+        self.d_margin        = float(mpc_cfg.get("safety_margin", 0.05))
+        self.method          = str(mpc_cfg.get("method", "msde")).lower()
 
-        # SVM hyperparams
-        self.svm_eps = float(mpc_cfg.get("svm_eps", 1e-6))
+        # SVM hyper-parameters (paper Section IV-A)
+        self.svm_eps   = float(mpc_cfg.get("svm_eps",   1e-6))
         self.svm_alpha = float(mpc_cfg.get("svm_alpha", 1e-4))
 
-        # Solver time budget
+        # IPOPT time budget per call
         self.max_cpu_time = float(
             mpc_cfg.get("max_cpu_time_msde", 30.0)
             if self.method == "msde"
             else mpc_cfg.get("max_cpu_time", 10.0)
         )
 
-        # Warm-start storage
-        self._warm_x = None  # (N+1, 5)
-        self._warm_u = None  # (N, 2)
+        # Warm-start storage (shifted after each solve)
+        self._warm_x: np.ndarray | None = None   # (N+1, 5)
+        self._warm_u: np.ndarray | None = None   # (N, 2)
 
-        # Cached NLP (built once per obstacle set)
-        self._cached_opti = None
-        self._cached_X = None
-        self._cached_U = None
-        self._cached_x0_param = None
+        # Cached NLP (rebuilt only when the obstacle set changes)
+        self._cached_opti:       ca.Opti | None = None
+        self._cached_X          = None
+        self._cached_U          = None
+        self._cached_x0_param   = None
         self._cached_xref_param = None
-        self._cached_obstacles_key = None
+        self._cached_uprev_param = None          # ← NEW: u_{k-1} parameter
+        self._cached_obs_key:   tuple | None = None
 
-    def reset_warm_start(self):
+    # ------------------------------------------------------------------
+    # Public interface
+    # ------------------------------------------------------------------
+
+    def reset_warm_start(self) -> None:
+        """Discard warm-start and force NLP rebuild on next call."""
         self._warm_x = None
         self._warm_u = None
         self._cached_opti = None
 
+    def solve(
+        self,
+        x: np.ndarray,
+        goal: np.ndarray,
+        obstacles: list,
+    ) -> tuple[np.ndarray, np.ndarray, SolveInfo]:
+        """Solve one MPC step.
+
+        Parameters
+        ----------
+        x         : (5,) current state [px, py, v, θ, δ]
+        goal      : (5,) reference state
+        obstacles : list of (n,2) polygon arrays or circle dicts
+
+        Returns
+        -------
+        u_opt  : (N, 2) optimal control sequence
+        x_pred : (N+1, 5) predicted trajectory
+        info   : SolveInfo
+        """
+        obs_key = self._obstacles_key(obstacles)
+        if self._cached_opti is None or self._cached_obs_key != obs_key:
+            self._build_nlp(obstacles)
+            self._cached_obs_key = obs_key
+
+        t0 = time.time()
+        u_opt, x_pred, converged = self._solve_nlp(x, goal)
+        return u_opt, x_pred, SolveInfo(
+            solve_time=time.time() - t0, converged=converged
+        )
+
+    # ------------------------------------------------------------------
+    # NLP construction
+    # ------------------------------------------------------------------
+
     def _obstacles_key(self, obstacles: list) -> tuple:
-        """Generate a hashable key for the obstacle set."""
         parts = []
         for obs in obstacles:
-            obs = np.asarray(obs, dtype=float)
-            parts.append(obs.tobytes())
+            if isinstance(obs, dict) and obs.get("type") == "circle":
+                parts.append(b"circle")
+                parts.append(np.asarray(obs["center"], dtype=float).tobytes())
+                parts.append(np.array([float(obs["radius"])]).tobytes())
+            else:
+                parts.append(np.asarray(obs, dtype=float).tobytes())
         return tuple(parts)
 
-    def _build_nlp(self, obstacles: list):
-        """Build the parametric NLP.  Called once per obstacle configuration."""
+    def _build_nlp(self, obstacles: list) -> None:
+        """Compile the parametric Opti NLP for the current obstacle set.
+
+        Called once per unique obstacle configuration; subsequent calls
+        just update parameter values (x0, x_ref, u_prev).
+        """
         opti = ca.Opti()
-        N = self.N
-        nx, nu = 5, 2
+        N, nx, nu = self.N, 5, 2
 
-        # ----- Decision variables -----
-        X = opti.variable(nx, N + 1)
-        U = opti.variable(nu, N)
+        # ── Decision variables ─────────────────────────────────────────
+        X = opti.variable(nx, N + 1)   # predicted states  x_0 … x_N
+        U = opti.variable(nu, N)       # control inputs    u_0 … u_{N-1}
 
-        # ----- Parameters (set at each solve call) -----
-        x0_param = opti.parameter(nx)
-        xref_param = opti.parameter(nx)
+        # ── Parameters (updated each call without rebuilding the NLP) ──
+        x0_p    = opti.parameter(nx)   # current state
+        xref_p  = opti.parameter(nx)   # goal state
+        uprev_p = opti.parameter(nu)   # u_{-1} (last applied control)
 
-        # ----- Initial condition -----
-        opti.subject_to(X[:, 0] == x0_param)
+        # ── Initial condition ──────────────────────────────────────────
+        opti.subject_to(X[:, 0] == x0_p)
 
-        # ----- Dynamics constraints (Eq. 2, KBM) -----
+        # ── Dynamics constraints (KBM, paper eq. 3) ───────────────────
+        # Reuse the compiled CasADi function from self.dynamics._f
+        # to avoid duplicating the model equations here.
         for k in range(N):
-            pk_x = X[0, k]
-            pk_y = X[1, k]
-            vk = X[2, k]
-            thetak = X[3, k]
-            deltak = X[4, k]
-            ak = U[0, k]
-            dk = U[1, k]
-
-            x_next = ca.vertcat(
-                pk_x + vk * ca.cos(thetak) * self.dt,
-                pk_y + vk * ca.sin(thetak) * self.dt,
-                vk + ak * self.dt,
-                thetak + (vk / self.L) * ca.tan(deltak) * self.dt,
-                deltak + dk * self.dt,
-            )
+            x_next = self.dynamics._f(X[:, k], U[:, k])
             opti.subject_to(X[:, k + 1] == x_next)
 
-        # ----- Cost function (Eq. 4) -----
-        cost = 0
-        Q_dm = ca.DM(self.Q)
-        R_dm = ca.DM(self.R)
+        # ── Cost function (paper eq. 4–6) ─────────────────────────────
+        # Stage cost uses Δu = u_k − u_{k-1}  (paper eq. 6 exactly).
+        Q_dm  = ca.DM(self.Q)
+        R_dm  = ca.DM(self.R)
         Sf_dm = ca.DM(self.Sf)
 
+        cost = ca.MX(0)
+        u_prev_k = uprev_p                     # u_{k-1} for k=0 is u_{-1}
         for k in range(N):
-            dx = X[:, k] - xref_param
-            cost += ca.mtimes([dx.T, Q_dm, dx]) + ca.mtimes([U[:, k].T, R_dm, U[:, k]])
+            dx   = X[:, k] - xref_p
+            du   = U[:, k] - u_prev_k          # Δu = u_k − u_{k-1}
+            cost += ca.mtimes([dx.T, Q_dm, dx]) + ca.mtimes([du.T, R_dm, du])
+            u_prev_k = U[:, k]
 
-        dx_N = X[:, N] - xref_param
+        # Terminal cost (eq. 5)
+        dx_N = X[:, N] - xref_p
         cost += ca.mtimes([dx_N.T, Sf_dm, dx_N])
 
-        # ----- Box constraints (Eq. 3) -----
+        opti.minimize(cost)
+
+        # ── Box constraints (paper eq. 10–11) ─────────────────────────
         for k in range(N):
-            opti.subject_to(opti.bounded(-self.acc_limit, U[0, k], self.acc_limit))
-            opti.subject_to(opti.bounded(-self.steer_rate_lim, U[1, k], self.steer_rate_lim))
+            opti.subject_to(
+                opti.bounded(-self.acc_limit,      U[0, k], self.acc_limit))
+            opti.subject_to(
+                opti.bounded(-self.steer_rate_lim, U[1, k], self.steer_rate_lim))
 
         for k in range(N + 1):
-            opti.subject_to(opti.bounded(-self.vel_limit, X[2, k], self.vel_limit))
-            opti.subject_to(opti.bounded(-self.steer_ang_limit, X[4, k], self.steer_ang_limit))
+            opti.subject_to(
+                opti.bounded(-self.vel_limit,       X[2, k], self.vel_limit))
+            opti.subject_to(
+                opti.bounded(-self.steer_ang_limit, X[4, k], self.steer_ang_limit))
 
-        # ----- Collision-avoidance constraints (Section IV) -----
-        vehicle_cfg_with_margin = dict(self.vehicle_cfg)
-        vehicle_cfg_with_margin["safety_margin"] = self.d_margin
+        # ── Collision-avoidance constraints (paper Section IV) ─────────
+        # Applied at k = 1 … N (k=0 is the current state, already committed).
+        vcfg_m = dict(self.vehicle_cfg)
+        vcfg_m["safety_margin"] = self.d_margin
 
         for k in range(1, N + 1):
-            pk_x = X[0, k]
-            pk_y = X[1, k]
-            thetak = X[3, k]
-
-            ego_verts = compute_ego_vertices_sym(pk_x, pk_y, thetak,
-                                                 vehicle_cfg_with_margin)
-
+            ego_verts = compute_ego_vertices_sym(
+                X[0, k], X[1, k], X[3, k], vcfg_m
+            )
             for obs in obstacles:
+                if isinstance(obs, dict) and obs.get("type") == "circle":
+                    circle_obstacle_constraints(
+                        opti, ego_verts,
+                        obs["center"], obs["radius"],
+                        d_margin=self.d_margin,
+                    )
+                    continue
+
                 obs_arr = np.asarray(obs, dtype=float)
                 if obs_arr.ndim != 2 or obs_arr.shape[1] != 2:
                     continue
 
                 if self.method == "svm":
-                    reg = svm_constraints(opti, ego_verts, obs_arr,
-                                          eps=self.svm_eps, alpha=self.svm_alpha)
-                    cost += reg
-                else:  # msde
-                    msde_constraints(opti, ego_verts, obs_arr,
-                                     d_margin=self.d_margin,
-                                     px=pk_x, py=pk_y, theta=thetak,
-                                     vehicle_cfg=vehicle_cfg_with_margin)
+                    reg = svm_constraints(
+                        opti, ego_verts, obs_arr,
+                        eps=self.svm_eps, alpha=self.svm_alpha,
+                    )
+                    cost += reg          # SVM regulariser added to objective
+                else:
+                    msde_constraints(
+                        opti, ego_verts, obs_arr,
+                        d_margin=self.d_margin,
+                        px=X[0, k], py=X[1, k], theta=X[3, k],
+                        vehicle_cfg=vcfg_m,
+                    )
 
-        # ----- Set objective -----
+        # Minimise updated cost expression (SVM adds regulariser terms)
         opti.minimize(cost)
 
-        # ----- Solver options (IPOPT, ref [25]) -----
+        # ── IPOPT solver options (paper Section V-B) ──────────────────
         p_opts = {"expand": True}
         s_opts = {
-            "max_iter": 5000,
-            "max_cpu_time": self.max_cpu_time,
-            "print_level": 0,
-            "sb": "yes",
-            "warm_start_init_point": "yes",
-            "mu_strategy": "adaptive",
-            "tol": 1e-4,
-            "acceptable_tol": 1e-3,
-            "acceptable_iter": 10,
-            "linear_solver": "mumps",
+            "max_iter":             5000,
+            "max_cpu_time":         self.max_cpu_time,
+            "print_level":          0,
+            "sb":                   "yes",
+            "warm_start_init_point":"yes",
+            "mu_strategy":          "adaptive",
+            "tol":                  1e-4,
+            "acceptable_tol":       1e-3,
+            "acceptable_iter":      10,
+            "linear_solver":        "mumps",
         }
         opti.solver("ipopt", p_opts, s_opts)
 
-        # Cache everything
-        self._cached_opti = opti
-        self._cached_X = X
-        self._cached_U = U
-        self._cached_x0_param = x0_param
-        self._cached_xref_param = xref_param
+        # Cache
+        self._cached_opti        = opti
+        self._cached_X           = X
+        self._cached_U           = U
+        self._cached_x0_param    = x0_p
+        self._cached_xref_param  = xref_p
+        self._cached_uprev_param = uprev_p
 
-    def _solve_nlp(self, x0: np.ndarray, goal: np.ndarray) -> tuple:
-        """Solve the cached NLP with the given x0 and goal."""
+    # ------------------------------------------------------------------
+    # NLP solve
+    # ------------------------------------------------------------------
+
+    def _solve_nlp(
+        self,
+        x0: np.ndarray,
+        goal: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, bool]:
+        """Set parameters, warm-start, and call IPOPT."""
         opti = self._cached_opti
-        X = self._cached_X
-        U = self._cached_U
-        N = self.N
-        nx, nu = 5, 2
+        X, U = self._cached_X, self._cached_U
+        N, nx, nu = self.N, 5, 2
 
-        opti.set_value(self._cached_x0_param, x0)
+        opti.set_value(self._cached_x0_param,   x0)
         opti.set_value(self._cached_xref_param, goal)
 
-        # Warm start
+        # u_{-1}: last applied control (or zeros at episode start)
+        u_prev = self._warm_u[0] if self._warm_u is not None else np.zeros(nu)
+        opti.set_value(self._cached_uprev_param, u_prev)
+
+        # Warm-start initial guess
         if self._warm_x is not None:
             for k in range(N + 1):
                 opti.set_initial(X[:, k], self._warm_x[k])
@@ -241,14 +326,14 @@ class MPCSolver:
             for k in range(N):
                 opti.set_initial(U[:, k], np.zeros(nu))
 
-        # Solve — suppress CasADi/IPOPT stdout
+        # Solve — suppress CasADi / IPOPT stdout
         converged = True
         old_stdout = sys.stdout
         sys.stdout = io.StringIO()
         try:
-            sol = opti.solve()
-            x_opt = np.array(sol.value(X)).T  # (N+1, 5)
-            u_opt = np.array(sol.value(U)).T  # (N, 2)
+            sol   = opti.solve()
+            x_opt = np.array(sol.value(X)).T   # (N+1, 5)
+            u_opt = np.array(sol.value(U)).T   # (N, 2)
         except RuntimeError:
             converged = False
             x_opt = np.array(opti.debug.value(X)).T
@@ -256,44 +341,16 @@ class MPCSolver:
         finally:
             sys.stdout = old_stdout
 
-        # Shift warm start by 1 step
+        # Shift warm-start forward by one step (receding horizon)
         self._warm_x = np.zeros((N + 1, nx))
         self._warm_u = np.zeros((N, nu))
         if N > 1:
-            self._warm_x[:N] = x_opt[1:]
-            self._warm_x[N] = x_opt[N]
+            self._warm_x[:N]    = x_opt[1:]
+            self._warm_x[N]     = x_opt[N]
             self._warm_u[:N - 1] = u_opt[1:]
-            self._warm_u[N - 1] = u_opt[N - 1]
+            self._warm_u[N - 1]  = u_opt[N - 1]
         else:
             self._warm_x = x_opt.copy()
             self._warm_u = u_opt.copy()
 
         return u_opt, x_opt, converged
-
-    def solve(self, x: np.ndarray, goal: np.ndarray, obstacles: list):
-        """Return (u_opt, x_pred, info) for the simulator loop.
-
-        Parameters
-        ----------
-        x : (5,) current state [px, py, v, theta, delta]
-        goal : (5,) reference state
-        obstacles : list of (n, 2) numpy arrays (convex polygon vertices)
-
-        Returns
-        -------
-        u_opt : (N, 2) optimal control sequence
-        x_pred : (N+1, 5) predicted state trajectory
-        info : SolveInfo
-        """
-        # Build NLP if obstacles changed or first call
-        obs_key = self._obstacles_key(obstacles)
-        if self._cached_opti is None or self._cached_obstacles_key != obs_key:
-            self._build_nlp(obstacles)
-            self._cached_obstacles_key = obs_key
-
-        t0 = time.time()
-        u_opt, x_pred, converged = self._solve_nlp(x, goal)
-        solve_time = time.time() - t0
-
-        info = SolveInfo(solve_time=solve_time, converged=converged)
-        return u_opt, x_pred, info

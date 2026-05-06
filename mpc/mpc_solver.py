@@ -5,5 +5,3 @@ This module intentionally stays thin. The actual policy logic lives in
 """
 
 from .policy import MPCSolver
-
-

@@ -42,8 +42,13 @@ _VEH_COLL    = "#e74c3c90"
 
 def _draw_obstacles(ax, obstacles, color=_WALL_COL):
     for obs in obstacles:
-        poly = plt.Polygon(obs, closed=True, fc=color, ec="black", lw=0.8)
-        ax.add_patch(poly)
+        if isinstance(obs, dict) and obs.get("type") == "circle":
+            circ = plt.Circle(tuple(obs["center"]), obs["radius"],
+                              fc=color, ec="black", lw=0.8)
+            ax.add_patch(circ)
+        else:
+            poly = plt.Polygon(obs, closed=True, fc=color, ec="black", lw=0.8)
+            ax.add_patch(poly)
 
 
 def _draw_walls(ax, walls):
@@ -243,7 +248,10 @@ def plot_trajectory(scenario: dict, sim_result, cfg: VehicleConfig,
     # Auto limits
     all_pts = traj[:, :2].copy()
     for obs in scenario["obstacles"]:
-        all_pts = np.vstack([all_pts, obs])
+        if isinstance(obs, dict) and obs.get("type") == "circle":
+            all_pts = np.vstack([all_pts, obs["center"]])
+        else:
+            all_pts = np.vstack([all_pts, obs])
     all_pts = np.vstack([all_pts, start[:2], goal[:2]])
     _auto_limits(ax, all_pts, pad=3.0)
 
