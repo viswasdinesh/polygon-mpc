@@ -127,7 +127,7 @@ def parallel_parking_mpc(n_starts: int | None = None):
     obstacles = [front_car, rear_car, curb]
 
     # Goal: centred in the gap
-    goal = np.array([0.0, car_w / 2, 0.0, 0.0, 0.0])
+    goal = np.array([-1.0, car_w/2, 0.0, 0.0, 0.0])
 
     # Start positions (in the lane beside the gap)
     lane_y = car_w + 1.0       # ~2.7 m from curb
@@ -274,3 +274,109 @@ def parallel_parking():
     return dict(name="Driving Beside Parked Cars",
                 walls=[parked1, parked2, parked3, curb],
                 start=start, goal=goal, waypoints=waypoints)
+
+
+# ======================================================================
+# 5. Dynamic Lane Merge (Moving Parallel Parking)
+# ======================================================================
+
+def _dynamic_box(cx, cy, hw, hh, vx, vy, theta=0.0):
+    """Return a dynamic rectangular obstacle descriptor."""
+    return {
+        "type": "dynamic_polygon",
+        "initial_center": np.array([cx, cy], dtype=float),
+        "hw": float(hw),
+        "hh": float(hh),
+        "theta": float(theta),
+        "velocity": np.array([vx, vy], dtype=float),
+    }
+
+def dynamic_lane_merge(n_starts: int | None = None):
+    """Ego vehicle merges into a moving gap between two vehicles.
+
+    Scenario: A "moving parallel parking" situation where the ego vehicle 
+    is in the right lane and must merge into a gap between two vehicles 
+    in the left lane. Both obstacle vehicles move at a constant velocity.
+    """
+    car_l, car_w = 4.0, 1.7
+    
+    # Lane setup
+    lane_width = car_w 
+    right_lane_y = 0.0
+    left_lane_y = lane_width
+
+    # Dynamics of the moving gap
+    merge_velocity = 8.0 # 10 m/s
+    gap_size = car_l + 10.0 # 14.0 m gap between cars
+
+    # Obstacles moving in the left lane
+    front_car = _dynamic_box(
+        cx=gap_size / 2 + car_l / 2, 
+        cy=left_lane_y, 
+        hw=car_l / 2, 
+        hh=car_w / 2, 
+        vx=merge_velocity, 
+        vy=0.0
+    )
+    
+    rear_car = _dynamic_box(
+        cx=-(gap_size / 2 + car_l / 2), 
+        cy=left_lane_y, 
+        hw=car_l / 2, 
+        hh=car_w / 2, 
+        vx=merge_velocity, 
+        vy=0.0
+    )
+
+    # Static boundaries (e.g., road edges) can still be defined using _box
+    road_top = _box(0.0, left_lane_y + lane_width, 50.0, 0.25)
+    road_bottom = _box(0.0, right_lane_y - lane_width, 50.0, 0.25)
+
+    obstacles = [front_car, rear_car, road_top, road_bottom]
+
+    # Dynamic target reference (the center of the moving gap)
+    dynamic_target = {
+        "initial_center": np.array([0.0, left_lane_y], dtype=float),
+        "velocity": np.array([merge_velocity, 0.0], dtype=float)
+    }
+
+    # Start positions (trailing behind in the right lane)
+    if n_starts is not None and n_starts <= 1:
+        # [x, y, v, theta, delta]
+        starts = [np.array([-15.0, right_lane_y, 10.0, 0.0, 0.0])]
+    else:
+        n = n_starts if n_starts is not None else 20
+        xs = np.linspace(-40.0, -25.0, n)
+        starts = [np.array([x, right_lane_y, merge_velocity, 0.0, 0.0]) for x in xs]
+
+    return dict(
+        name="Dynamic Lane Merge",
+        obstacles=obstacles,
+        start=starts[-1], 
+        dynamic_target=dynamic_target,
+        starts=starts,
+    )
+
+
+def dynamic_lane_merge_behind_second(n_starts: int | None = None):
+    """Dynamic lane merge starting behind the second dynamic obstacle."""
+    base = dynamic_lane_merge(n_starts=None)
+    dyn_obstacles = [o for o in base['obstacles']
+                     if isinstance(o, dict) and o.get('type') == 'dynamic_polygon']
+    second_obs = dyn_obstacles[1] if len(dyn_obstacles) > 1 else dyn_obstacles[0]
+
+    # Start behind the second obstacle by one vehicle length plus margin.
+    start_x = float(second_obs['initial_center'][0]) - (
+        float(second_obs['hw']) + 4.0 + 2.0
+    )
+    start = np.array([start_x, 0.0,
+                      float(base['dynamic_target']['velocity'][0]),
+                      0.0, 0.0])
+
+    return dict(
+        name="Dynamic Lane Merge Behind Second Obstacle",
+        obstacles=base['obstacles'],
+        dynamic_target=base['dynamic_target'],
+        start=start,
+        starts=[start],
+    )

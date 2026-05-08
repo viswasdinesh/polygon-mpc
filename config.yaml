@@ -3,7 +3,7 @@ vehicle:
   length: 4.0             # m  (l_car)
   width:  1.7             # m  (w_car)
   rear_overhang: 0.8      # m  (l_roh)
-  vel_limit: 2.0          # m/s
+  vel_limit: 15.0          # m/s
   steer_ang_limit: 0.70   # rad
   
 control:
@@ -12,7 +12,7 @@ control:
 
 mpc:
   dt: 0.2                   # s  (Delta_tau = Delta_t = 0.2s)
-  horizon: 30               # N = 20 steps => 4s lookahead
+  horizon: 5              # N = 20 steps => 4s lookahead
   max_steps: 5000             # max simulation steps per episode
   safety_margin: 0.05        # m  (d_margin from paper)
   acc_limit: 1.0             # m/s^2  (v_dot_lim)
@@ -63,8 +63,8 @@ cost:
         delta: 5.0
     parallel_parking:
       Q:
-        x: 0.5
-        y: 0.5
+        x: 0.3
+        y: 0.3
         v: 0.05
         theta: 0.5
         delta: 0.05
@@ -72,8 +72,8 @@ cost:
         a: 0.2
         delta_dot: 20.0
       Q_terminal:
-        x: 800.0
-        y: 800.0
+        x: 700.0
+        y: 700.0
         v: 20.0
         theta: 400.0
         delta: 20.0
