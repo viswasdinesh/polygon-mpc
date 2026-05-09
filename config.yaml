@@ -1,0 +1,95 @@
+# ══════════════════════════════════════════════════════════════════════
+# MPPI + highway-env configuration
+# ══════════════════════════════════════════════════════════════════════
+
+# ── Environment ───────────────────────────────────────────────────────
+env:
+  lanes_count: 4
+  vehicles_count: 20
+  duration: 60           # episode length [s]
+  simulation_frequency: 15   # internal physics Hz
+  policy_frequency: 10       # MPPI decision Hz  →  dt = 1/policy_frequency
+  seed: 42
+
+# ── Route definition ──────────────────────────────────────────────────
+# A sequence of segments the ego should follow in order.
+# Each segment is active until ego passes its `exit_x` threshold.
+#
+# Fields per segment:
+#   lane_id      : target lane index (0 = rightmost in highway-env)
+#   speed        : desired longitudinal speed [m/s]
+#   exit_x       : ego x position at which to advance to the next segment
+#                  (use a very large number for the final segment)
+#   lookahead    : how many metres ahead on the corridor to place the goal [m]
+#   label        : human-readable name (printed in the terminal)
+#
+# Lane numbering (highway-env, lanes_count=4):
+#   0 = rightmost   (slow lane)
+#   1 = right-centre
+#   2 = left-centre
+#   3 = leftmost    (fast lane)
+#
+# Example route: cruise in lane 1 → overtake into lane 2 → return to lane 0
+route:
+  - lane_id: 1
+    speed: 22.0
+    exit_x: 150.0
+    lookahead: 25.0
+    label: "cruise lane 1"
+
+  - lane_id: 2
+    speed: 28.0
+    exit_x: 300.0
+    lookahead: 30.0
+    label: "overtake in lane 2"
+
+  - lane_id: 1
+    speed: 25.0
+    exit_x: 450.0
+    lookahead: 25.0
+    label: "return to lane 1"
+
+  - lane_id: 0
+    speed: 20.0
+    exit_x: 1.0e9      # never exits — final segment
+    lookahead: 20.0
+    label: "settle in lane 0"
+
+# ── MPPI solver ───────────────────────────────────────────────────────
+mppi:
+  K: 1000              # number of rollout samples
+  N: 20                # prediction horizon steps
+  temperature: 10.0    # lambda: higher = smoother but less aggressive
+  sigma: [2.0, 0.15]   # noise std dev [acceleration m/s², steer_rate rad/s]
+  momentum: 0.3        # EMA blend with previous nominal sequence
+
+  # Actuator bounds
+  acc_bounds: [-4.0, 4.0]         # m/s²
+  steer_rate_bounds: [-0.5, 0.5]  # rad/s
+
+  # State bounds
+  vel_bounds: [0.0, 40.0]          # m/s
+  steer_ang_bounds: [-0.6, 0.6]   # rad
+
+  # Cost weights
+  w_pos: 1.0           # longitudinal corridor tracking
+  w_lat: 120.0         # lateral lane-centre tracking  ← key for no corner-cutting
+  w_head: 3.0          # heading toward corridor goal
+  w_orient: 0.0        # terminal orientation matching
+  w_vel: 8.0           # speed tracking
+  w_du: 5.0            # control smoothness (Δu penalty)
+  w_collision: 5.0e4   # MSDE collision penalty
+  w_terminal_pos: 80.0
+  w_terminal_vel: 10.0
+  w_terminal_head: 40.0
+  w_theta_limit: 10.0  # soft heading limit (±45°)
+  safety_margin: 0.35  # extra metres of padding around vehicles
+
+  num_elites: 20       # elite trajectories kept for logging
+
+# ── Vehicle geometry (must match highway-env defaults) ────────────────
+vehicle:
+  length: 5.0          # m
+  width: 2.0           # m
+  wheelbase: 2.8       # m
+  rear_overhang: 1.0   # m  (reference point = rear axle)

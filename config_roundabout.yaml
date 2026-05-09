@@ -1,0 +1,159 @@
+# ══════════════════════════════════════════════════════════════════════
+# MPPI + highway-env  —  roundabout-v0 configuration
+# ══════════════════════════════════════════════════════════════════════
+
+# ── Environment ───────────────────────────────────────────────────────
+env:
+  duration: 30               # episode length [s]  (default is only 11 s — extend it)
+  simulation_frequency: 15   # internal physics Hz
+  policy_frequency: 5        # MPPI decision Hz  →  dt = 0.2 s
+  #                            (slower than highway because the roundabout is tight;
+  #                             more sim steps per decision = smoother arcs)
+  seed: 0
+
+# ── Route definition ──────────────────────────────────────────────────
+# The roundabout road network uses NAMED NODES, not lane indices.
+# Each ring arc is one edge: (from_node, to_node, lane_index).
+#
+# Full node map (from highway-env _make_road source):
+#
+#   Access roads (straight + sine):
+#     South entry : ser → ses → se
+#     South exit  : sx  → sxs → sxr
+#     East  entry : eer → ees → ee
+#     East  exit  : ex  → exs → exr
+#     North entry : ner → nes → ne
+#     North exit  : nx  → nxs → nxr
+#     West  entry : wer → wes → we
+#     West  exit  : wx  → wxs → wxr
+#
+#   Ring arcs (two lanes: 0 = inner, 1 = outer):
+#     se → ex   (south-east quadrant)
+#     ex → ee   (east quadrant entry zone)
+#     ee → nx   (east-north quadrant)
+#     nx → ne   (north quadrant entry zone)
+#     ne → wx   (north-west quadrant)
+#     wx → we   (west quadrant entry zone)
+#     we → sx   (west-south quadrant)
+#     sx → se   (south quadrant entry zone)
+#
+# Default ego spawn: ser → ses → se (south entry), heading north.
+# Default ego plan_route_to("nxs") → exits at north.
+#
+# Route below: south entry → ring → north exit
+# Each segment stays active until `exit_lon` metres along that edge are passed.
+#
+# Fields:
+#   from_node   : start node of the lane edge
+#   to_node     : end node of the lane edge
+#   lane_index  : 0 = inner ring lane, 1 = outer ring lane
+#   speed       : desired speed on this segment [m/s]
+#   lookahead   : arc-length ahead of ego on this edge for goal projection [m]
+#   label       : human-readable name
+#   exit_lon    : longitudinal position (arc-length from edge start) at which
+#                 to advance to the next segment.  Set very large for the last.
+
+route:
+  # ── South approach ─────────────────────────────────────────────
+  - from_node: "ser"
+    to_node:   "ses"
+    lane_index: 0
+    speed: 8.0
+    lookahead: 15.0
+    exit_lon: 1.0e9        # stay until the node itself transitions
+    label: "south entry straight"
+
+  - from_node: "ses"
+    to_node:   "se"
+    lane_index: 0
+    speed: 7.0
+    lookahead: 10.0
+    exit_lon: 1.0e9
+    label: "south entry sine merge"
+
+  # ── Ring arcs (inner lane = 0) ──────────────────────────────────
+  - from_node: "se"
+    to_node:   "ex"
+    lane_index: 0
+    speed: 8.0
+    lookahead: 12.0
+    exit_lon: 1.0e9
+    label: "ring SE→EX"
+
+  - from_node: "ex"
+    to_node:   "ee"
+    lane_index: 0
+    speed: 8.0
+    lookahead: 10.0
+    exit_lon: 1.0e9
+    label: "ring EX→EE"
+
+  - from_node: "ee"
+    to_node:   "nx"
+    lane_index: 0
+    speed: 8.0
+    lookahead: 12.0
+    exit_lon: 1.0e9
+    label: "ring EE→NX"
+
+  - from_node: "nx"
+    to_node:   "ne"
+    lane_index: 0
+    speed: 7.0
+    lookahead: 10.0
+    exit_lon: 1.0e9
+    label: "ring NX→NE (exit zone)"
+
+  # ── North exit ──────────────────────────────────────────────────
+  - from_node: "nx"
+    to_node:   "nxs"
+    lane_index: 0
+    speed: 6.0
+    lookahead: 10.0
+    exit_lon: 1.0e9
+    label: "north exit sine"
+
+  - from_node: "nxs"
+    to_node:   "nxr"
+    lane_index: 0
+    speed: 8.0
+    lookahead: 15.0
+    exit_lon: 1.0e9        # terminal segment
+    label: "north exit straight"
+
+# ── MPPI solver ───────────────────────────────────────────────────────
+mppi:
+  K: 800               # fewer samples than highway — roundabout is slower, tighter
+  N: 15                # shorter horizon [steps]  (N * dt = 3 s at 5 Hz)
+  temperature: 5.0     # lower temp → more decisive (needed for tight curves)
+  sigma: [1.5, 0.20]   # [accel m/s², steer_rate rad/s]  — less aggressive noise
+  momentum: 0.4        # slightly more momentum for smooth circular motion
+
+  acc_bounds: [-3.0, 2.0]         # [m/s²]  gentler in roundabout
+  steer_rate_bounds: [-0.6, 0.6]  # [rad/s]  wider — tight curves need more steer
+
+  vel_bounds: [0.0, 15.0]          # [m/s]  roundabout top speed is low
+  steer_ang_bounds: [-0.7, 0.7]   # [rad]
+
+  # Cost weights — lateral tracking is critical on circular arcs
+  w_pos: 0.5           # longitudinal (less important; just keep moving)
+  w_lat: 200.0         # lateral — HIGH: prevents cutting the circular arc
+  w_head: 5.0          # heading — important for smooth arc following
+  w_orient: 1.0        # terminal heading alignment
+  w_vel: 6.0           # speed tracking
+  w_du: 8.0            # smoothness — higher than highway (narrow road)
+  w_collision: 8.0e4   # collision penalty
+  w_terminal_pos: 60.0
+  w_terminal_vel: 8.0
+  w_terminal_head: 50.0
+  w_theta_limit: 5.0   # soft limit — roundabout legitimately needs large headings
+  safety_margin: 0.5   # more padding — roundabout is narrow
+
+  num_elites: 15
+
+# ── Vehicle geometry ──────────────────────────────────────────────────
+vehicle:
+  length: 5.0
+  width: 2.0
+  wheelbase: 2.8
+  rear_overhang: 1.0
