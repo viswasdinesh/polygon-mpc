@@ -3,60 +3,54 @@ goal_selector_roundabout.py
 ============================
 Corridor goal selector for MPPI on highway-env's roundabout-v0.
 
-Why this is a separate file from goal_selector.py
---------------------------------------------------
-The highway version walks the road network by **lane_id integer** — this works
-because highway-v0 has a single straight edge with N parallel lanes.
+BUG HISTORY — all four bugs that caused the ego to drive into the centre:
+---------------------------------------------------------------------------
+Bug 1 (original): exit_lon=1e9 on every segment → _maybe_advance() never fired
+                  → selector permanently stuck on seg 0 (south approach straight).
 
-The roundabout has a completely different network topology:
-  • Ring arcs are CircularLane objects (not StraightLane).
-  • Each arc is identified by a (from_node, to_node) pair of named strings,
-    e.g. ("se", "ex"), not a lane index.
-  • Arc-length is measured along the curve, not the x-axis.
-  • The ego passes through a sequence of short arc edges in order —
-    detecting which edge the ego is currently on requires projecting the
-    ego world position onto each candidate edge.
+Bug 2 (original): Duplicate nx→ne segment before nx→nxs caused a goal teleport
+                  at the exit, snapping steering off-lane.
 
-This selector handles all of that correctly.
+Bug 3 (original): segment_changed property mutated _prev_seg on read — a
+                  consume-once side-effect hidden inside a property getter.
 
-Public API  (identical surface to CorridorGoalSelector)
----------
+Bug 4 (THIS FIX): |lat| > 6.0 lateral-exceedance check in _maybe_advance()
+                  cascaded through ALL ring arcs the instant the ego was on the
+                  approach road ~6 m outside the ring.
+
+                  From ego position [2, 26] on the approach, every CircularLane
+                  in the ring has |lat| ≈ 6.1 m (ego is 6 m past the outer ring
+                  edge). The while loop fired on se→ex, then ex→ee, then ee→nx,
+                  and landed on nx→nxs (north exit) as the "current" segment
+                  while the ego was still driving down the entry road.
+                  MPPI chased the north-exit goal by going straight through the
+                  centre island — exactly what the screenshots show.
+
+  Fix: REMOVED the lateral exceedance check from _maybe_advance entirely.
+       Two clean advancement signals only:
+         (a) lon >= lane.length - 1.0   — ego reached the geometric end of the arc.
+         (b) ego.lane_index matches a later route segment — highway-env's lane
+             tracker already moved the ego forward; snap to that segment.
+
+Public API
+----------
     selector = RoundaboutGoalSelector(route_cfg)
-    goal     = selector.get_goal(ego_x, ego_y, road)   # → np.ndarray [4]
+    goal     = selector.get_goal(ego_x, ego_y, road, ego_lane_index)
     label    = selector.current_label
-    seg      = selector.current_segment
-    changed  = selector.segment_changed
+    idx      = selector.segment_index
+    changed  = selector.pop_segment_changed()   # consume-once (Bug 3 fix)
     selector.reset()
-    selector.status(ego_x, ego_y)                       # → str
-
-How segment advancement works
-------------------------------
-Each segment names a specific (from_node, to_node, lane_index) edge.
-Every step:
-  1.  We retrieve the lane object from the road network.
-  2.  We project the ego world position onto that lane to get a longitudinal
-      position (arc-length from edge start).
-  3.  If lon ≥ exit_lon  OR  the ego's closest lane in the network is already
-      the *next* edge (meaning it passed the node boundary), we advance.
-  4.  The goal is placed at  min(lon + lookahead, edge_length - 0.5)  along the
-      lane centre — this gives a world (x, y) and heading.
-
-Handling the transition to the next road network edge
-------------------------------------------------------
-highway-env's CircularLane.local_coordinates() projects correctly to arc-length.
-We use this for both the current position and for placing the goal point.
+    selector.status(ego_x, ego_y, road)
 """
 
 from __future__ import annotations
-import math
+import warnings
 import numpy as np
 
 
-def _get_lane(road, from_node: str, to_node: str, lane_index: int):
-    """Retrieve a lane object from the road network by edge name + index.
+# ── Lane helpers ──────────────────────────────────────────────────────────────
 
-    Returns None if the edge or index doesn't exist.
-    """
+def _get_lane(road, from_node: str, to_node: str, lane_index: int):
     try:
         lanes = road.network.graph[from_node][to_node]
         if lane_index < len(lanes):
@@ -66,56 +60,68 @@ def _get_lane(road, from_node: str, to_node: str, lane_index: int):
     return None
 
 
-def _project_ego_on_lane(lane, ego_x: float, ego_y: float):
-    """Project ego world position onto a lane.  Returns (lon, lat).
-
-    Works for both StraightLane and CircularLane — both implement
-    local_coordinates(world_pos) → (longitudinal, lateral).
-    """
-    ego_pos = np.array([ego_x, ego_y])
+def _project(lane, ego_x: float, ego_y: float):
     try:
-        lon, lat = lane.local_coordinates(ego_pos)
+        lon, lat = lane.local_coordinates(np.array([ego_x, ego_y]))
         return float(lon), float(lat)
     except Exception:
         return 0.0, 0.0
 
 
-def _goal_from_lane(lane, goal_lon: float):
-    """Return (world_x, world_y, heading) at arc-length goal_lon along lane."""
-    # Clamp to lane extent
+def _lane_length(lane) -> float:
     try:
-        if hasattr(lane, 'length') and lane.length < 1e8:
-            goal_lon = min(goal_lon, lane.length - 0.5)
+        if hasattr(lane, "length") and lane.length < 1e8:
+            return float(lane.length)
     except Exception:
         pass
-    goal_lon = max(goal_lon, 0.0)
+    return 1e9
 
+
+def _goal_world(lane, goal_lon: float):
+    goal_lon = float(np.clip(goal_lon, 0.0, _lane_length(lane) - 0.5))
     try:
-        pos     = lane.position(goal_lon, 0.0)   # lateral = 0 → centre line
+        pos     = lane.position(goal_lon, 0.0)
         heading = lane.heading_at(goal_lon)
         return float(pos[0]), float(pos[1]), float(heading)
     except Exception:
         return 0.0, 0.0, 0.0
 
 
+# ── Selector ──────────────────────────────────────────────────────────────────
+
 class RoundaboutGoalSelector:
-    """Stateful goal selector that walks a named-edge route on the roundabout.
+    """Walks a named-edge route and returns the MPPI goal each step.
 
     Parameters
     ----------
     route_cfg : list[dict]
-        Loaded from config_roundabout.yaml ``route`` key.  Each dict must have:
-          from_node, to_node, lane_index, speed, lookahead, exit_lon, label
+        Each entry must have: from_node, to_node, lane_index, speed, lookahead, label.
+        exit_lon is accepted but ignored (advancement is geometry-driven).
     """
 
     def __init__(self, route_cfg: list[dict]):
         if not route_cfg:
-            raise ValueError("route_cfg must contain at least one segment.")
-        self._route    = route_cfg
-        self._seg_idx  = 0
-        self._prev_seg = -1
+            raise ValueError("route_cfg must have at least one segment.")
+        self._route       = route_cfg
+        self._seg_idx     = 0
+        self._seg_changed = False
 
-    # ── Properties ────────────────────────────────────────────────────
+        # Lookup: (from_node, to_node, lane_index) -> route index
+        # Used for fast-advance when ego.lane_index already matches a later segment.
+        self._edge_to_idx: dict[tuple, int] = {}
+        seen: set[tuple] = set()
+        for i, seg in enumerate(route_cfg):
+            key = (seg["from_node"], seg["to_node"], int(seg["lane_index"]))
+            if key in seen:
+                warnings.warn(
+                    f"Duplicate edge {key} at route index {i}. "
+                    "Remove the duplicate to avoid goal teleports.",
+                    stacklevel=2,
+                )
+            seen.add(key)
+            self._edge_to_idx[key] = i
+
+    # ── Properties ────────────────────────────────────────────────────────────
 
     @property
     def current_segment(self) -> dict:
@@ -126,110 +132,118 @@ class RoundaboutGoalSelector:
         return self.current_segment.get("label", f"seg{self._seg_idx}")
 
     @property
-    def segment_changed(self) -> bool:
-        changed = self._seg_idx != self._prev_seg
-        self._prev_seg = self._seg_idx
-        return changed
+    def segment_index(self) -> int:
+        return self._seg_idx
 
-    # ── Main API ──────────────────────────────────────────────────────
+    def pop_segment_changed(self) -> bool:
+        """True once after each segment advance. Bug 3 fix: explicit consume-once."""
+        v = self._seg_changed
+        self._seg_changed = False
+        return v
 
-    def get_goal(self, ego_x: float, ego_y: float, road) -> np.ndarray:
-        """Compute the MPPI goal for this timestep.
+    # ── Main API ──────────────────────────────────────────────────────────────
 
-        Returns
-        -------
-        goal : np.ndarray  shape (4,)  →  [gx, gy, gv, g_theta]
+    def get_goal(
+        self,
+        ego_x: float,
+        ego_y: float,
+        road,
+        ego_lane_index=None,
+    ) -> np.ndarray:
+        """Return goal [gx, gy, gv, g_theta] for this timestep.
+
+        Parameters
+        ----------
+        ego_lane_index : tuple or None
+            Pass ego.lane_index so the selector can fast-advance when highway-env's
+            lane tracker has already moved the ego to a later route segment.
         """
-        seg = self.current_segment
+        # 1. Fast-advance via ego.lane_index
+        if ego_lane_index is not None:
+            later = self._edge_to_idx.get(tuple(ego_lane_index))
+            if later is not None and later > self._seg_idx:
+                self._seg_idx     = later
+                self._seg_changed = True
 
-        # ── Try to advance the segment ─────────────────────────────
-        # Strategy: project ego onto the current edge.  If the longitudinal
-        # coordinate exceeds exit_lon, or if the lane object doesn't exist
-        # (ego has crossed the node boundary), advance.
-        self._maybe_advance(ego_x, ego_y, road)
+        # 2. End-of-arc advance (no lateral check — Bug 4 fix)
+        self._advance_by_arc_end(ego_x, ego_y, road)
 
-        seg = self.current_segment
-
-        # ── Retrieve the target lane object ───────────────────────
-        fn  = seg["from_node"]
-        tn  = seg["to_node"]
-        li  = int(seg["lane_index"])
-        lane = _get_lane(road, fn, tn, li)
+        # 3. Fetch lane and place goal
+        seg  = self.current_segment
+        lane = _get_lane(road, seg["from_node"], seg["to_node"],
+                         int(seg["lane_index"]))
 
         if lane is None:
-            # Edge not found — network transition; advance one step
             if self._seg_idx < len(self._route) - 1:
-                self._seg_idx += 1
+                self._seg_idx     += 1
+                self._seg_changed  = True
             seg  = self.current_segment
-            fn   = seg["from_node"]
-            tn   = seg["to_node"]
-            li   = int(seg["lane_index"])
-            lane = _get_lane(road, fn, tn, li)
+            lane = _get_lane(road, seg["from_node"], seg["to_node"],
+                             int(seg["lane_index"]))
 
         if lane is None:
-            # Ultimate fallback: return current ego position as goal
-            return np.array([ego_x, ego_y,
-                             float(seg["speed"]), 0.0], dtype=np.float64)
+            return np.array([ego_x, ego_y, float(seg["speed"]), 0.0])
 
-        # ── Project ego onto lane, place goal ahead ────────────────
-        lon, _ = _project_ego_on_lane(lane, ego_x, ego_y)
+        lon, _   = _project(lane, ego_x, ego_y)
         goal_lon = lon + float(seg["lookahead"])
-        gx, gy, g_theta = _goal_from_lane(lane, goal_lon)
-        gv = float(seg["speed"])
+        gx, gy, gth = _goal_world(lane, goal_lon)
+        return np.array([gx, gy, float(seg["speed"]), gth], dtype=np.float64)
 
-        return np.array([gx, gy, gv, g_theta], dtype=np.float64)
+    # ── Advancement ───────────────────────────────────────────────────────────
 
-    def _maybe_advance(self, ego_x: float, ego_y: float, road):
-        """Advance segment pointer when the ego passes exit_lon."""
+    def _advance_by_arc_end(self, ego_x: float, ego_y: float, road):
+        """Advance the segment pointer when lon >= lane.length - 1.0.
+
+        Bug 4 fix: lateral exceedance check (|lat| > 6.0) has been REMOVED.
+
+        Why it broke: from the approach road, the ego is ~6 m outside the ring
+        radius (ring outer edge at r=24 m, ego at r≈26 m). Every CircularLane
+        in the ring therefore has |lat| ≈ 6.1 m. The while loop fired on
+        se→ex, ex→ee, ee→nx in a single call and landed on nx→nxs (north exit)
+        as the active segment while the ego was still on the approach straight.
+        MPPI then drove straight through the centre island chasing that goal.
+        """
         while self._seg_idx < len(self._route) - 1:
             seg  = self.current_segment
-            fn   = seg["from_node"]
-            tn   = seg["to_node"]
-            li   = int(seg["lane_index"])
-            lane = _get_lane(road, fn, tn, li)
+            lane = _get_lane(road, seg["from_node"], seg["to_node"],
+                             int(seg["lane_index"]))
 
             if lane is None:
-                # Lane doesn't exist any more → ego has passed this edge
-                self._seg_idx += 1
+                self._seg_idx     += 1
+                self._seg_changed  = True
                 continue
 
-            lon, lat = _project_ego_on_lane(lane, ego_x, ego_y)
-            exit_lon = float(seg["exit_lon"])
-
-            # Primary condition: ego passed the nominal exit position
-            if lon >= exit_lon:
-                self._seg_idx += 1
+            lon, _ = _project(lane, ego_x, ego_y)
+            if lon >= _lane_length(lane) - 1.0:
+                self._seg_idx     += 1
+                self._seg_changed  = True
                 continue
 
-            # Secondary condition: ego is well past the end of the lane
-            try:
-                if hasattr(lane, 'length') and lon >= lane.length - 1.0:
-                    self._seg_idx += 1
-                    continue
-            except Exception:
-                pass
+            break
 
-            # Tertiary: ego is very far laterally → probably on the next edge
-            if abs(lat) > 6.0:
-                self._seg_idx += 1
-                continue
-
-            break   # still on this segment
+    # ── Lifecycle ─────────────────────────────────────────────────────────────
 
     def reset(self):
-        """Call on env.reset() to restart from the first segment."""
-        self._seg_idx  = 0
-        self._prev_seg = -1
+        self._seg_idx     = 0
+        self._seg_changed = False
 
-    # ── Diagnostics ───────────────────────────────────────────────────
+    # ── Diagnostics ───────────────────────────────────────────────────────────
 
-    def status(self, ego_x: float, ego_y: float) -> str:
-        seg  = self.current_segment
-        nxt  = (self._route[self._seg_idx + 1]
-                if self._seg_idx + 1 < len(self._route) else None)
-        nxt_str = (f" → next: '{nxt['label']}'" if nxt else " (final)")
+    def status(self, ego_x: float, ego_y: float, road=None) -> str:
+        seg = self.current_segment
+        nxt = (self._route[self._seg_idx + 1]
+               if self._seg_idx + 1 < len(self._route) else None)
+        nxt_str = f" → next: '{nxt['label']}'" if nxt else " (final)"
+        lon_str = ""
+        if road is not None:
+            lane = _get_lane(road, seg["from_node"], seg["to_node"],
+                             int(seg["lane_index"]))
+            if lane is not None:
+                lon, lat = _project(lane, ego_x, ego_y)
+                lon_str  = f" lon={lon:.1f}/{_lane_length(lane):.1f}m lat={lat:.2f}m"
         return (
             f"[seg {self._seg_idx}] '{self.current_label}' | "
             f"edge=({seg['from_node']}→{seg['to_node']}) "
-            f"lane={seg['lane_index']} spd={seg['speed']} m/s{nxt_str}"
+            f"lane={seg['lane_index']} spd={seg['speed']} m/s"
+            f"{lon_str}{nxt_str}"
         )

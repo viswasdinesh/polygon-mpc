@@ -42,6 +42,7 @@ import highway_env  # noqa: F401  — registers all envs including roundabout-v0
 
 from runner import calc_obstacle_trajectory, execute_step
 from goal_selector_roundabout import RoundaboutGoalSelector
+import roundabout_wrapper  # noqa: F401  — patches RoundaboutEnv at import time
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -262,10 +263,10 @@ def main(config_path: str = "config_roundabout.yaml"):
         # ── Corridor goal from roundabout road network ───────────────
         # env.unwrapped.road exposes the live RoadNetwork with all
         # CircularLane and StraightLane objects.
-        goal = selector.get_goal(px, py, env.unwrapped.road)
+        goal = selector.get_goal(px, py, env.unwrapped.road, env.unwrapped.vehicle.lane_index)
 
-        if selector.segment_changed:
-            print(f"\n  ▶  {selector.status(px, py)}\n")
+        if selector.pop_segment_changed():
+            print(f"\n  ▶  {selector.status(px, py, env.unwrapped.road)}\n")
 
         # ── Obstacle extraction ──────────────────────────────────────
         obstacles = extract_obstacles(obs_raw)
